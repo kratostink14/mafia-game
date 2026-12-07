@@ -16,12 +16,131 @@ MIN_PLAYERS = 5
 next_player_id = 0
 
 
-def chatting():
-    pass
+def chatting(player_id, username, text):
+    with clients_lock:
+        recipients = [
+            (
+                recipient_id,
+                player["conn"],
+                player["send_lock"],
+            )
+            for recipient_id, player in clients.items()
+            if player["username"] is not None
+        ]
+
+    for recipient_id, recipient_conn, send_lock in recipients:
+        if recipient_id == player_id:
+            reply = f"You said: {text}"
+        else:
+            reply = (
+                f"Player {player_id} ({username}) says: {text}"
+            )
+
+        try:
+            with send_lock:
+                send_message(recipient_conn, {
+                    "type": "chat",
+                    "text": reply,
+                })
+        except OSError as error:
+            print(
+                f"Cannot send to player {recipient_id}: {error}"
+            )
 
 
 def voting():
     pass
+
+def create_new_client(player_id, conn, addr):
+    # Добавляем игрока под общим lock.
+    with clients_lock:
+        clients[player_id] = {
+            "conn": conn,
+            "addr": addr,
+            "send_lock": threading.Lock(),
+            "username": None,
+            "role": None,
+            "alive": True,
+            # "actions": {
+            #     "chatting": chatting,
+            #     "voting": voting,
+            # },
+        }
+
+def night():
+    pass
+
+def start_game(player_id, player_conn, player_send_lock) -> bool:
+    global game_started
+
+    error_text = None
+    role_targets = {}
+
+    with clients_lock:
+        active = []
+        for pid, player in clients.items():
+            if player["username"] is not None:
+                active.append(pid)
+
+        if player_id != host_id:
+            error_text = "Not host"
+        elif game_started:
+            error_text = "Game has already started yet"
+        elif len(active) < MIN_PLAYERS:
+            error_text = "Not enough players to start"
+        else:
+            game_started = True 
+            roles = assign_roles(active)
+
+            for pid, role in roles.items():
+                clients[pid]["role"] = role
+
+            for pid in active:
+                role_targets[pid] = {
+                    "conn": clients[pid]["conn"],
+                    "send_lock": clients[pid]["send_lock"],
+                    "username": clients[pid]["username"],
+                    "role": roles[pid]
+                }
+    if error_text is not None:
+        with player_send_lock:
+            send_message(player_conn, {
+                "type": "system",
+                "text": error_text,
+            })
+        return 
+    for pid, target in role_targets.items():
+        role = target["role"]
+        role_text = f"Your role: {role.name}. {role.description}"
+        if role.team == TEAM_MAFIA:
+            teammates = []
+            for other_pid, other in role_targets.items():
+                if other_pid != pid and other["role"].team == TEAM_MAFIA:
+                    teammates.append(other["username"])
+            if teammates:
+                role_text += f"Your mafia teammate: {', '.join(teammates)}."
+        try:
+            with target["send_lock"]:
+                send_message(target["conn"], {
+                    "type": "role",
+                    "text": role_text,
+                    "role": role.name,
+                    "team": role.team,
+                })
+        except OSError as e:
+            print(f"Cannot send role {pid}: {e}")
+    for pid, target in role_targets.items():
+        try:
+            with target["send_lock"]:
+                send_message(target["conn"], {
+                    "type": "system",
+                    "text": "Roles have been assigned. Game begins"
+                })
+                game_started = True
+        except OSError as e:
+            print(f"Can't send announcement to player {pid}: {e}")
+    return 
+
 
 
 def ask_username_and_get_it(conn, reader):
@@ -43,26 +162,6 @@ def ask_username_and_get_it(conn, reader):
         raise ValueError("Username must be a non-empty string")
 
     return username.strip()
-
-def create_new_client(player_id, conn, addr):
-    # Добавляем игрока под общим lock.
-    with clients_lock:
-        clients[player_id] = {
-            "conn": conn,
-            "addr": addr,
-            "send_lock": threading.Lock(),
-            "username": None,
-            "role": None,
-            "alive": True,
-            "actions": {
-                "chatting": chatting,
-                "voting": voting,
-            },
-        }
-
-
-def get_role():
-    pass
 
 
 def handle_player(player_id, conn):
@@ -136,7 +235,7 @@ def handle_player(player_id, conn):
                             "text": permission_text,
                         })
                 except OSError as error:
-                    print(f"Cannot send to player {recipient_id}: {error}")
+                    print(f"Cannot send to player {player_conn}: {error}")
 
             while True:
                 message = receive_message(reader)
@@ -160,105 +259,15 @@ def handle_player(player_id, conn):
 
                 # /start logic ULUGBEK
                 if text.strip() == "/start":
-                    error_text = None
-                    role_targets = {}
+                    start_game(player_id=player_id,
+                        player_conn=player_conn,
+                        player_send_lock=player_send_lock
+                    )
+                if game_started:
+                    print("GAME STARTED")
 
-                    with clients_lock:
-                        active = []
-                        for pid, player in clients.items():
-                            if player["username"] is not None:
-                                active.append(pid)
+                chatting(player_id=player_id, username=username, text=text)
 
-                        if player_id != host_id:
-                            error_text = "Not host"
-                        elif game_started:
-                            error_text = "Game has already started yet"
-                        elif len(active) < MIN_PLAYERS:
-                            error_text = "Not enough players to start"
-                        else:
-                            game_started = True 
-                            roles = assign_roles(active)
-
-                            for pid, role in roles.items():
-                                clients[pid]["role"] = role
-
-                            for pid in active:
-                                role_targets[pid] = {
-                                    "conn": clients[pid]["conn"],
-                                    "send_lock": clients[pid]["send_lock"],
-                                    "username": clients[pid]["username"],
-                                    "role": roles[pid]
-                                }
-                    if error_text is not None:
-                        with player_send_lock:
-                            send_message(player_conn, {
-                                "type": "system",
-                                "text": error_text,
-                            })
-                        continue
-                    for pid, target in role_targets.items():
-                        role = target["role"]
-                        role_text = f"Your role: {role.name}. {role.description}"
-                        if role.team == TEAM_MAFIA:
-                            teammates = []
-                            for other_pid, other in role_targets.items():
-                                if other_pid != pid and other["role"].team == TEAM_MAFIA:
-                                    teammates.append(other["username"])
-                            if teammates:
-                                role_text += f"Your mafia teammate: {', '.join(teammates)}."
-                        try:
-                            with target["send_lock"]:
-                                send_message(target["conn"], {
-                                    "type": "role",
-                                    "text": role_text,
-                                    "role": role.name,
-                                    "team": role.team,
-                                })
-                        except OSError as e:
-                            print(f"Cannot send role {pid}: {e}")
-                    for pid, target in role_targets.items():
-                        try:
-                            with target["send_lock"]:
-                                send_message(target["conn"], {
-                                    "type": "system",
-                                    "text": "Roles have been assigned. Game begins"
-                                })
-                        except OSError as e:
-                            print(f"Can't send announcement to player {pid}: {e}")
-                    continue
-        
-                        
-                with clients_lock:
-                    recipients = [
-                        (
-                            recipient_id,
-                            player["conn"],
-                            player["send_lock"],
-                        )
-                        for recipient_id, player in clients.items()
-                        if player["username"] is not None
-                    ]
-
-                for recipient_id, recipient_conn, send_lock in recipients:
-                    if recipient_id == player_id:
-                        reply = f"You said: {text}"
-                    else:
-                        reply = (
-                            f"Player {player_id} ({username}) says: {text}"
-                        )
-
-                    try:
-                        with send_lock:
-                            send_message(recipient_conn, {
-                                "type": "chat",
-                                "text": reply,
-                            })
-                    except OSError as error:
-                        print(
-                            f"Cannot send to player {recipient_id}: {error}"
-                        )
-
-                
                 print(f"Received from player {player_id}: {message}")
 
                 

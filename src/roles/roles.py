@@ -10,6 +10,8 @@ class Role:
     night_action = None
     description = "You have no night action"
 
+    
+
 class Civilian(Role):
     pass
 
@@ -21,13 +23,11 @@ class Mafia(Role):
 
 class Sheriff(Role):
     name = "sheriff"
-    team = TEAM_TOWN
     night_action = "check"
     description = "Check one player each night"
 
 class Doctor(Role):
     name = "doctor"
-    team = TEAM_TOWN
     night_action = "heal"
     description = "Save one player each night"
 
