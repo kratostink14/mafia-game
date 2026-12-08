@@ -4,37 +4,66 @@ import threading
 # This is from our file protocol.py, which contains the send_message and receive_message functions.
 from src.protocol import send_message, receive_message
 from src.roles.roles import assign_roles, TEAM_MAFIA
+from src.server import state
+from src.server.state import clients, clients_lock, MIN_PLAYERS
+from src.server.night import night, handle_night_command, get_night_role, NIGHT_COMMANDS
 
 
-clients = {}
-clients_lock = threading.Lock()
+def create_new_client(player_id, conn, addr):
+    # Добавляем игрока под общим lock.
+    with clients_lock:
+        clients[player_id] = {
+            "conn": conn,
+            "addr": addr,
+            "send_lock": threading.Lock(),
+            "username": None,
+            "role": None,
+            "alive": True,
+            "immune": False,
+        }
 
-host_id = None
-game_started = False
-MIN_PLAYERS = 5
+def recieve_chat_text(reader) -> str:
+    message = receive_message(reader)
 
-next_player_id = 0
+    if message is None:
+        return None
 
+    if not isinstance(message, dict):
+        raise ValueError("Expected a JSON object")
 
-def chatting(player_id, username, text):
+    if message.get("type") != "chat":
+        raise ValueError("Expected chat message")
+
+    text = message.get("text")
+
+    if not isinstance(text, str):
+        raise ValueError("Expected text to be a string")
+
+    return text.strip() # Ignore empty messages
+
+def chatting(player_id: int, username: str, text: str, for_mafia: bool):
     with clients_lock:
         recipients = [
             (
                 recipient_id,
                 player["conn"],
                 player["send_lock"],
+                player["role"]
             )
             for recipient_id, player in clients.items()
             if player["username"] is not None
         ]
 
-    for recipient_id, recipient_conn, send_lock in recipients:
+    for recipient_id, recipient_conn, send_lock, role in recipients:
         if recipient_id == player_id:
             reply = f"You said: {text}"
+        elif for_mafia:
+            if role is None or role.team != TEAM_MAFIA:
+                continue                      # не мафии мафиозный чат не отправляем
+            reply = f"[MAFIA] {player_id} ({username}): {text}"
         else:
-            reply = (
-                f"Player {player_id} ({username}) says: {text}"
-            )
+            reply = f"Player {player_id} ({username}) says: {text}"
+
 
         try:
             with send_lock:
@@ -48,31 +77,7 @@ def chatting(player_id, username, text):
             )
 
 
-def voting():
-    pass
-
-def create_new_client(player_id, conn, addr):
-    # Добавляем игрока под общим lock.
-    with clients_lock:
-        clients[player_id] = {
-            "conn": conn,
-            "addr": addr,
-            "send_lock": threading.Lock(),
-            "username": None,
-            "role": None,
-            "alive": True,
-            # "actions": {
-            #     "chatting": chatting,
-            #     "voting": voting,
-            # },
-        }
-
-def night():
-    pass
-
-def start_game(player_id, player_conn, player_send_lock) -> bool:
-    global game_started
-
+def start_game(player_id, player_conn, player_send_lock):
     error_text = None
     role_targets = {}
 
@@ -82,14 +87,14 @@ def start_game(player_id, player_conn, player_send_lock) -> bool:
             if player["username"] is not None:
                 active.append(pid)
 
-        if player_id != host_id:
+        if player_id != state.host_id:
             error_text = "Not host"
-        elif game_started:
+        elif state.game_started:
             error_text = "Game has already started yet"
         elif len(active) < MIN_PLAYERS:
             error_text = "Not enough players to start"
         else:
-            game_started = True 
+            state.game_started = True
             roles = assign_roles(active)
 
             for pid, role in roles.items():
@@ -108,7 +113,7 @@ def start_game(player_id, player_conn, player_send_lock) -> bool:
                 "type": "system",
                 "text": error_text,
             })
-        return 
+        return
     for pid, target in role_targets.items():
         role = target["role"]
         role_text = f"Your role: {role.name}. {role.description}"
@@ -118,7 +123,7 @@ def start_game(player_id, player_conn, player_send_lock) -> bool:
                 if other_pid != pid and other["role"].team == TEAM_MAFIA:
                     teammates.append(other["username"])
             if teammates:
-                role_text += f"Your mafia teammate: {', '.join(teammates)}."
+                role_text += f" Your mafia teammate: {', '.join(teammates)}."
         try:
             with target["send_lock"]:
                 send_message(target["conn"], {
@@ -136,14 +141,17 @@ def start_game(player_id, player_conn, player_send_lock) -> bool:
                     "type": "system",
                     "text": "Roles have been assigned. Game begins"
                 })
-                game_started = True
         except OSError as e:
             print(f"Can't send announcement to player {pid}: {e}")
-    return 
+
+    # Ночь в отдельном потоке: иначе поток хоста застрянет в ожидании
+    # и не сможет читать его собственные команды.
+    threading.Thread(target=night, daemon=True).start()
 
 
 
-def ask_username_and_get_it(conn, reader):
+
+def ask_username_and_get_it(conn, reader) -> str:
     send_message(conn, {"type": "username_request", "text": "Please enter your username: "})
     message = receive_message(reader)
 
@@ -165,9 +173,6 @@ def ask_username_and_get_it(conn, reader):
 
 
 def handle_player(player_id, conn):
-    global host_id 
-    global game_started
-
     try:
         with conn.makefile("rb") as reader:
             username = ask_username_and_get_it(conn, reader)
@@ -179,17 +184,17 @@ def handle_player(player_id, conn):
             with clients_lock:
                 clients[player_id]["username"] = username
 
-                if host_id is None:
-                    host_id = player_id
+                if state.host_id is None:
+                    state.host_id = player_id
 
-                is_host = player_id == host_id
+                is_host = player_id == state.host_id
 
                 player_count = 0
 
                 for player in clients.values():
                     if player["username"] is not None:
                         player_count += 1
-                
+
                 recipients = [
                     (
                         player["conn"],
@@ -198,10 +203,10 @@ def handle_player(player_id, conn):
                     for player in clients.values()
                     if player["username"] is not None
                 ]
-                
+
                 player_conn = clients[player_id]["conn"]
                 player_send_lock = clients[player_id]["send_lock"]
-                host_name = clients[host_id]["username"]
+                host_name = clients[state.host_id]["username"]
 
             text = (
                 f"Welcome, {username}! Your ID: {player_id}. "
@@ -228,7 +233,7 @@ def handle_player(player_id, conn):
                 try:
                     if recipient_conn == player_conn:
                         continue  # Skip sending to the player who just joined
-                    
+
                     with send_lock:
                         send_message(recipient_conn, {
                             "type": "system",
@@ -238,39 +243,49 @@ def handle_player(player_id, conn):
                     print(f"Cannot send to player {player_conn}: {error}")
 
             while True:
-                message = receive_message(reader)
+                text = recieve_chat_text(reader=reader)
 
-                if message is None:
+                if text is None:
                     break
+                if not text:
+                    continue
 
-                if not isinstance(message, dict):
-                    raise ValueError("Expected a JSON object")
-
-                if message.get("type") != "chat":
-                    raise ValueError("Expected chat message")
-
-                text = message.get("text")
-
-                if not isinstance(text, str):
-                    raise ValueError("Expected text to be a string")                    
-
-                if not text.strip():
-                    continue  # Ignore empty messages
+                print(f"Received from player {player_id}: {text}")
 
                 # /start logic ULUGBEK
-                if text.strip() == "/start":
+                if text == "/start":
                     start_game(player_id=player_id,
                         player_conn=player_conn,
                         player_send_lock=player_send_lock
                     )
-                if game_started:
-                    print("GAME STARTED")
+                    continue
 
-                chatting(player_id=player_id, username=username, text=text)
+                # Ночные команды: /heal, /check, /kill
+                if text.split()[0] in NIGHT_COMMANDS:
+                    reply = handle_night_command(player_id, text)
+                    with player_send_lock:
+                        send_message(player_conn, {"type": "system", "text": reply})
+                    continue
 
-                print(f"Received from player {player_id}: {message}")
+                # Обычное сообщение: в какой чат его отправить
+                night_role = get_night_role()
 
-                
+                with clients_lock:
+                    my_role = clients[player_id]["role"]
+                    alive = clients[player_id]["alive"]
+
+                is_mafia = my_role is not None and my_role.team == TEAM_MAFIA
+
+                if night_role == "mafia" and is_mafia and alive:
+                    chatting(player_id, username, text, for_mafia=True)   # чат мафии
+                elif night_role is not None:
+                    with player_send_lock:
+                        send_message(player_conn, {
+                            "type": "system",
+                            "text": "It's night. You can't talk now.",
+                        })
+                else:
+                    chatting(player_id, username, text, for_mafia=False)  # общий чат
 
     except (OSError, UnicodeError, ValueError) as error:
         print(f"Error handling player {player_id}: {error}")
@@ -287,8 +302,8 @@ def handle_player(player_id, conn):
                 if player["username"] is not None
             ]
 
-            if player_id == host_id:
-                host_id = min(available_players_ids) if available_players_ids else None
+            if player_id == state.host_id:
+                state.host_id = min(available_players_ids) if available_players_ids else None
 
             player_count = len(available_players_ids)
 
@@ -298,8 +313,8 @@ def handle_player(player_id, conn):
             ]
 
             host_name = (
-                clients[host_id]["username"]
-                if host_id is not None
+                clients[state.host_id]["username"]
+                if state.host_id is not None
                 else None
             )
 
@@ -321,12 +336,10 @@ def handle_player(player_id, conn):
                         })
                 except OSError as error:
                     print(f"Cannot send to player: {error}")
-        
+
 
 
 def main():
-    global next_player_id
-
     server_socket = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     server_socket.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     server_socket.bind(("127.0.0.1", 12345))
@@ -339,8 +352,8 @@ def main():
 
         print(conn, addr)
 
-        next_player_id += 1
-        player_id = next_player_id
+        state.next_player_id += 1
+        player_id = state.next_player_id
 
         create_new_client(player_id, conn, addr)
 
