@@ -2,7 +2,7 @@ import random
 from collections import Counter
 from time import monotonic
 
-from src.roles.roles import MIN_PLAYERS, TEAM_MAFIA, assign_roles
+from roles import MIN_PLAYERS, TEAM_MAFIA, assign_roles
 
 
 PHASE_SECONDS = {
@@ -21,11 +21,10 @@ HELP = (
 
 
 class Game:
-    """Состояние игры меняет только поток, обрабатывающий очередь событий."""
+    """Правила игры. Сервер вызывает эти методы под общей блокировкой."""
 
-    def __init__(self, send, time_scale=1):
+    def __init__(self, send):
         self.send = send
-        self.time_scale = time_scale
         self.players = {}
         self.roles = {}
         self.alive = set()
@@ -39,7 +38,9 @@ class Game:
         self.votes = {}
 
     def broadcast(self, text, recipients=None, kind="system"):
-        for player_id in self.players if recipients is None else recipients:
+        if recipients is None:
+            recipients = self.players
+        for player_id in recipients:
             self.send(player_id, text, kind)
 
     def label(self, player_id):
@@ -142,7 +143,7 @@ class Game:
 
     def enter(self, phase):
         self.phase = phase
-        seconds = PHASE_SECONDS[phase] * self.time_scale
+        seconds = PHASE_SECONDS[phase]
         self.deadline = monotonic() + seconds
         if phase == "doctor":
             self.protected = None
@@ -208,7 +209,7 @@ class Game:
 
     @staticmethod
     def read_target(args):
-        if len(args) == 1 and len(args[0]) <= 12 and args[0].isascii() and args[0].isdigit():
+        if len(args) == 1 and len(args[0]) <= 12 and args[0].isdecimal():
             return int(args[0])
         return None
 
