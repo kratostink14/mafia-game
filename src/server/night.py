@@ -5,11 +5,13 @@
 #   ask_role() отправляет запрос и ждёт threading.Event.
 #   Ответы читает НЕ night(), а поток handle_player игрока: он вызывает
 #   handle_night_command(), которая записывает голос и будит night().
+#   night() возвращает id убитого игрока (или None) — дальше этим
+#   занимается игровой цикл в game.py.
 import threading
 from collections import Counter
 
-from src.protocol import send_message
 from src.server.state import clients, clients_lock
+from src.server.messaging import send_to, broadcast, alive_players_text
 
 NIGHT_TURN_TIMEOUT = 60  # секунд на ход одной роли
 
@@ -24,30 +26,37 @@ night_lock = threading.Lock()
 # {"role": "mafia", "event": Event, "voters": {pid, ...}, "votes": {pid: target}}
 current_turn = None
 
-doctor_heal_counter = 0
+# Сколько раз доктор уже лечил себя за игру (можно только один раз)
+doctor_self_heals = 0
+
+
+def reset_night_state():
+    """Вызывается в начале каждой новой игры."""
+    global doctor_self_heals, current_turn
+    doctor_self_heals = 0
+    with night_lock:
+        current_turn = None
 
 
 # ---------- последствия действий (вызывать под clients_lock) ----------
 
 def healing(player_id):
-    global doctor_heal_counter
+    global doctor_self_heals
     if clients[player_id]["role"].name == "doctor":
-        if doctor_heal_counter == 0:
-            clients[player_id]["immune"] = True
-            doctor_heal_counter += 1
-            return None
-        else:
-            doctor_heal_counter -= 1
-            return "Doctor can't be healed twice"
+        if doctor_self_heals >= 1:
+            return "Doctor can heal himself only once per game"
+        doctor_self_heals += 1
     clients[player_id]["immune"] = True
     return None
 
 
 def killing(player_id):
+    """Возвращает True, если игрок умер (его не вылечили)."""
     if clients[player_id]["immune"]:
         clients[player_id]["immune"] = False
-    else:
-        clients[player_id]["alive"] = False
+        return False
+    clients[player_id]["alive"] = False
+    return True
 
 
 def checking(player_id):
@@ -65,23 +74,12 @@ def get_night_role():
         return current_turn["role"] if current_turn else None
 
 
-def send_to(player_id, text):
-    with clients_lock:
-        player = clients.get(player_id)
-        if player is None:
-            return
-        conn, send_lock = player["conn"], player["send_lock"]
-    try:
-        with send_lock:
-            send_message(conn, {"type": "system", "text": text})
-    except OSError as e:
-        print(f"Cannot send to player {player_id}: {e}")
-
-
-def ask_role(role_name, pids, prompt, timeout=NIGHT_TURN_TIMEOUT):
+def ask_role(role_name, pids, prompt, timeout=None):
     """Просит игроков роли выбрать цель и ждёт, пока проголосуют все
     (или пройдёт timeout). Возвращает id цели или None."""
     global current_turn
+    if timeout is None:
+        timeout = NIGHT_TURN_TIMEOUT
 
     event = threading.Event()
     with night_lock:
@@ -92,15 +90,9 @@ def ask_role(role_name, pids, prompt, timeout=NIGHT_TURN_TIMEOUT):
             "votes": {},
         }
 
-    with clients_lock:
-        players_list = ", ".join(
-            f"{pid}: {p['username']}"
-            for pid, p in clients.items()
-            if p["alive"] and p["username"] is not None
-        )
-
+    players_list = alive_players_text()
     for pid in pids:
-        send_to(pid, f"{prompt} Players: {players_list}")
+        send_to(pid, f"{prompt} You have {timeout} seconds. Players: {players_list}")
 
     event.wait(timeout=timeout)  # handle_night_command вызовет event.set()
 
@@ -109,6 +101,8 @@ def ask_role(role_name, pids, prompt, timeout=NIGHT_TURN_TIMEOUT):
         current_turn = None
 
     if not votes:
+        for pid in pids:
+            send_to(pid, "Time is up. You did nothing this night.")
         return None
     # Больше всего голосов; при ничьей — тот, за кого проголосовали раньше.
     target, _ = Counter(votes.values()).most_common(1)[0]
@@ -116,6 +110,7 @@ def ask_role(role_name, pids, prompt, timeout=NIGHT_TURN_TIMEOUT):
 
 
 def night():
+    """Проводит одну ночь. Возвращает id убитого или None."""
     night_players = {
         "doctor": None,
         "sheriff": None,
@@ -137,6 +132,7 @@ def night():
     # 1. Доктор
     doctor = night_players["doctor"]
     if doctor is not None:
+        broadcast("The doctor wakes up...")
         target = ask_role("doctor", [doctor], 'Night. Write "/heal ID".')
         if target is not None:
             with clients_lock:
@@ -147,6 +143,7 @@ def night():
     # 2. Шериф
     sheriff = night_players["sheriff"]
     if sheriff is not None:
+        broadcast("The sheriff wakes up...")
         target = ask_role("sheriff", [sheriff], 'Night. Write "/check ID".')
         if target is not None:
             with clients_lock:
@@ -155,8 +152,10 @@ def night():
                 send_to(sheriff, f"Player {target} is {result}")
 
     # 3. Мафия: обсуждают в своём чате, потом каждый голосует /kill
+    killed = None
     mafia = night_players["mafia"]
     if mafia:
+        broadcast("The mafia wakes up...")
         target = ask_role(
             "mafia",
             mafia,
@@ -164,8 +163,10 @@ def night():
         )
         if target is not None:
             with clients_lock:
-                if target in clients:
-                    killing(target)
+                if target in clients and killing(target):
+                    killed = target
+
+    return killed
 
 
 # ---------- обработка команд из handle_player ----------
@@ -183,7 +184,8 @@ def handle_night_command(player_id, text):
     with clients_lock:
         role = clients[player_id]["role"]
         alive = clients[player_id]["alive"]
-        target_ok = target in clients and clients[target]["alive"]
+        target_ok = target in clients and clients[target]["alive"] \
+            and clients[target]["role"] is not None
 
     if not target_ok:
         return "No such alive player"
@@ -203,3 +205,14 @@ def handle_night_command(player_id, text):
             current_turn["event"].set()  # проголосовали все — будим night()
 
     return "Accepted"
+
+
+def player_left(player_id):
+    """Игрок отключился: не ждём его голоса до конца таймера."""
+    with night_lock:
+        if current_turn is None or player_id not in current_turn["voters"]:
+            return
+        current_turn["voters"].discard(player_id)
+        current_turn["votes"].pop(player_id, None)
+        if set(current_turn["votes"]) >= current_turn["voters"]:
+            current_turn["event"].set()

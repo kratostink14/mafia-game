@@ -6,7 +6,24 @@ from src.protocol import send_message, receive_message
 from src.roles.roles import assign_roles, TEAM_MAFIA
 from src.server import state
 from src.server.state import clients, clients_lock, MIN_PLAYERS
-from src.server.night import night, handle_night_command, get_night_role, NIGHT_COMMANDS
+from src.server.messaging import alive_players_text
+from src.server import night as night_module
+from src.server import day as day_module
+from src.server.night import handle_night_command, NIGHT_COMMANDS
+from src.server.day import handle_day_command, DAY_COMMANDS
+from src.server.game import run_game
+
+HELP_TEXT = (
+    "Commands:\n"
+    "  /start        - start the game (host only, in the lobby)\n"
+    "  /heal ID      - doctor, at night\n"
+    "  /check ID     - sheriff, at night\n"
+    "  /kill ID      - mafia, at night (mafia can chat with each other all night)\n"
+    "  /ready        - day: you are ready to vote\n"
+    "  /vote ID      - day: vote to kick a player (/vote skip to skip)\n"
+    "  /players      - list alive players\n"
+    "  /quit         - leave"
+)
 
 
 def create_new_client(player_id, conn, addr):
@@ -144,9 +161,9 @@ def start_game(player_id, player_conn, player_send_lock):
         except OSError as e:
             print(f"Can't send announcement to player {pid}: {e}")
 
-    # Ночь в отдельном потоке: иначе поток хоста застрянет в ожидании
+    # Игровой цикл в отдельном потоке: иначе поток хоста застрянет в ожидании
     # и не сможет читать его собственные команды.
-    threading.Thread(target=night, daemon=True).start()
+    threading.Thread(target=run_game, daemon=True).start()
 
 
 
@@ -180,8 +197,20 @@ def handle_player(player_id, conn):
             if username is None:
                 return
 
+            # Во время игры новых игроков не пускаем: у них не будет роли.
+            with clients_lock:
+                game_in_progress = state.game_started
+            if game_in_progress:
+                send_message(conn, {
+                    "type": "system",
+                    "text": "The game is already in progress. Try again later.",
+                })
+                return
+
             # Сохраняем имя под lock.
             with clients_lock:
+                if state.game_started:  # /start успел пройти между проверками
+                    raise ValueError("Game started while player was joining")
                 clients[player_id]["username"] = username
 
                 if state.host_id is None:
@@ -260,32 +289,48 @@ def handle_player(player_id, conn):
                     )
                     continue
 
-                # Ночные команды: /heal, /check, /kill
-                if text.split()[0] in NIGHT_COMMANDS:
+                command = text.split()[0]
+                reply = None
+
+                if command == "/help":
+                    reply = HELP_TEXT
+                elif command == "/players":
+                    reply = f"Alive players: {alive_players_text() or 'game not started'}"
+                elif command in NIGHT_COMMANDS:   # /heal, /check, /kill
                     reply = handle_night_command(player_id, text)
+                elif command in DAY_COMMANDS:     # /ready, /vote
+                    reply = handle_day_command(player_id, text)
+                elif command.startswith("/"):
+                    reply = "Unknown command. Type /help"
+
+                if reply is not None:
                     with player_send_lock:
                         send_message(player_conn, {"type": "system", "text": reply})
                     continue
 
                 # Обычное сообщение: в какой чат его отправить
-                night_role = get_night_role()
-
                 with clients_lock:
                     my_role = clients[player_id]["role"]
                     alive = clients[player_id]["alive"]
+                    phase = state.phase
 
-                is_mafia = my_role is not None and my_role.team == TEAM_MAFIA
+                in_game = my_role is not None and alive
+                is_mafia = in_game and my_role.team == TEAM_MAFIA
 
-                if night_role == "mafia" and is_mafia and alive:
+                if phase == state.PHASE_LOBBY:
+                    chatting(player_id, username, text, for_mafia=False)  # лобби
+                elif not in_game:
+                    reply = "You are out of the game. You can't talk."
+                elif phase == state.PHASE_NIGHT and is_mafia:
                     chatting(player_id, username, text, for_mafia=True)   # чат мафии
-                elif night_role is not None:
-                    with player_send_lock:
-                        send_message(player_conn, {
-                            "type": "system",
-                            "text": "It's night. You can't talk now.",
-                        })
+                elif phase == state.PHASE_NIGHT:
+                    reply = "It's night. You can't talk now."
                 else:
-                    chatting(player_id, username, text, for_mafia=False)  # общий чат
+                    chatting(player_id, username, text, for_mafia=False)  # общий чат днём
+
+                if reply is not None:
+                    with player_send_lock:
+                        send_message(player_conn, {"type": "system", "text": reply})
 
     except (OSError, UnicodeError, ValueError) as error:
         print(f"Error handling player {player_id}: {error}")
@@ -320,6 +365,10 @@ def handle_player(player_id, conn):
 
         conn.close()
         print(f"Connection with player {player_id} closed.")
+
+        # Если шла игра — не ждём голоса ушедшего игрока.
+        night_module.player_left(player_id)
+        day_module.player_left(player_id)
 
         if removed_player is not None and removed_player["username"] is not None:
             notification_text = f"{removed_player['username']} left.\n Total players: {player_count}. Minimum: {MIN_PLAYERS}."
