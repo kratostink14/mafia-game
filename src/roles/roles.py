@@ -35,11 +35,7 @@ def build_roles(player_count, rng=random):
     if player_count < MIN_PLAYERS:
         raise ValueError("Not enough players")
 
-    """
-    Подбор кол-ва мафии на кол-во игроков, // - целочисленное деление(9//4 = 2, а не 2.25)
-    если игроков 5-6 мафия одна, 8-9 мафии две
-    """
-    mafia_count = max(1, player_count // 4)
+    mafia_count = 1 + (player_count - MIN_PLAYERS) // 4
 
     # с помощью генератора списка создется лист мафии
     roles = [Mafia() for _ in range(mafia_count)] 

@@ -1,88 +1,81 @@
-# This imports from the python library
-import socket, threading
+import argparse
+import socket
+import threading
+
 from prompt_toolkit import PromptSession
 from prompt_toolkit.patch_stdout import patch_stdout
-# This is from our file protocol.py, which contains the send_message and receive_message functions.
-from src.protocol import send_message, receive_message
+
+from src.protocol import receive_message, send_message
 
 
-client = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-
-client.connect(("127.0.0.1", 12345))
-# client.connect(("192.168.19.225", 12345))
-print("CONNECTED")
-
-reader = client.makefile("rb")
-
-username_message = receive_message(reader)
-
-if (
-    not isinstance(username_message, dict)
-    or username_message.get("type") != "username_request"
-):
-    print("Failed to receive username request from server.")
-    reader.close()
-    client.close()
-    raise SystemExit("Invalid registration request or connection closed")
-
-
-username = ""
-
-while not username:
-    username = input(username_message["text"]).strip()
-
-send_message(client, {
-    "type": "username",
-    "text": username,
-})
-
-def receive_messages():
+def receive_messages(reader, stopped):
     try:
         while True:
             message = receive_message(reader)
-
             if message is None:
-                print("Server disconnected.")
                 break
+            text = message.get("text")
+            if isinstance(text, str):
+                print(text)
+    except (OSError, ValueError) as error:
+        if not stopped.is_set():
+            print(f"Ошибка чтения: {error}")
+    finally:
+        if not stopped.is_set():
+            stopped.set()
+            print("Соединение закрыто. Нажми Enter для выхода.")
 
-            print(message["text"])
 
-    except (OSError, UnicodeError, ValueError) as error:
-        print(f"Error receiving message: {error}")
-        
+def play(host, port):
+    with socket.create_connection((host, port)) as client:
+        with client.makefile("rb") as reader:
+            request = receive_message(reader)
+            if request is None or request.get("type") != "username_request":
+                raise ValueError("Сервер не запросил имя игрока.")
+            username = ""
+            while not username:
+                entered = input(request["text"]).strip()
+                if 1 <= len(entered) <= 32 and entered.isprintable():
+                    username = entered
+                else:
+                    print("Введи имя от 1 до 32 печатных символов.")
+            send_message(client, {"type": "username", "text": username})
 
-thread = threading.Thread(target=receive_messages)
+            stopped = threading.Event()
+            session = PromptSession(erase_when_done=True)
+            receiver = threading.Thread(target=receive_messages, args=(reader, stopped))
+            with patch_stdout():
+                receiver.start()
+                try:
+                    while not stopped.is_set():
+                        text = session.prompt("> ").strip()
+                        if text == "/quit" or stopped.is_set():
+                            break
+                        if len(text) > 500:
+                            print("Максимум 500 символов.")
+                        elif text:
+                            send_message(client, {"type": "chat", "text": text})
+                finally:
+                    stopped.set()
+                    try:
+                        client.shutdown(socket.SHUT_RDWR)
+                    except OSError:
+                        pass
+                    receiver.join()
 
-session = PromptSession(erase_when_done=True)
 
-try:
-    with patch_stdout():
-        thread.start()
-
-        while True:
-            message = session.prompt("Your message: ")
-
-            if not message:
-                continue
-
-            if message == "/quit":
-                break
-
-            send_message(client, {
-                "type": "chat",
-                "text": message,
-            })
-except Exception as error:
-    print(f"Error sending message: {error}")
-finally:
+def main():
+    parser = argparse.ArgumentParser(description="Mafia terminal client")
+    parser.add_argument("--host", default="127.0.0.1")
+    parser.add_argument("--port", type=int, default=12345)
+    args = parser.parse_args()
     try:
-        client.shutdown(socket.SHUT_RDWR)
-    except OSError:
+        play(args.host, args.port)
+    except (EOFError, KeyboardInterrupt):
         pass
+    except (OSError, ValueError) as error:
+        print(f"Ошибка: {error}")
 
-    thread.join()
-    reader.close()
-    client.close()
 
-    print("Connection closed.")
-
+if __name__ == "__main__":
+    main()

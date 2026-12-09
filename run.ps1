@@ -10,7 +10,9 @@
 param(
     [Parameter(Mandatory = $true)]
     [ValidateSet("server", "client")]
-    [string]$Target
+    [string]$Target,
+    [string]$Address = "127.0.0.1",
+    [int]$Port = 12345
 )
 
 $ErrorActionPreference = "Stop"
@@ -29,10 +31,10 @@ if (-not (Test-Path ".\venv\Scripts\Activate.ps1")) {
 . .\venv\Scripts\Activate.ps1
 
 # 3. Поставить зависимости (если уже стоят, pip ничего не скачает)
-if (Test-Path ".\reqirements.txt") {
-    python -m pip install -q -r .\reqirements.txt
+if (Test-Path ".\requirements.txt") {
+    python -m pip install -q -r .\requirements.txt
 }
 
 # 4. Запустить как модуль: python -m src.server.server / src.client.client
 Write-Host "Starting $Target..."
-python -m "src.$Target.$Target"
+python -m "src.$Target.$Target" --host $Address --port $Port
